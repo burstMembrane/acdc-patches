@@ -1,0 +1,407 @@
+#pragma once
+
+#include "Patch.h"
+#include "ACDC.h"
+#include "DcBlockingFilter.h"
+#include "CircularBuffer.h"
+#include "VoltsPerOctave.h"
+#include "BiquadFilter.h"
+#include "Grain.hpp"
+#include "dsp.h" // for SoftLimit
+
+//#define PROFILE
+
+#ifdef PROFILE
+#include <string.h>
+#endif
+
+using namespace daisysp;
+
+// TODO: want more grains, but not sure how much more optimizing can be done
+static const int MAX_GRAINS = 32;
+// must be power of two
+static const int RECORD_BUFFER_SIZE = 1 << 19; // approx 11 seconds at 48k
+static const int RECORD_BUFFER_WRAP = RECORD_BUFFER_SIZE - 1;
+
+class GrainzPatch : public Patch
+{
+  // Knobs (ACDC PARAMETER_A-D)
+  const PatchParameterId inDryWet = PARAMETER_A;
+  const PatchParameterId inSize = PARAMETER_B;
+  const PatchParameterId inSpeed = PARAMETER_C;
+  const PatchParameterId inDensity = PARAMETER_D;
+  const PatchButtonId    inFreeze = BUTTON_1;
+  const PatchButtonId    inTrigger = BUTTON_2;
+
+  // MIDI-only controls (AE+ avoids AA-AD which drive input LEDs)
+  const PatchParameterId inEnvelope = PARAMETER_AE;
+  const PatchParameterId inSpread = PARAMETER_AF;
+  const PatchParameterId inVelocity = PARAMETER_AG;
+
+  // outputs
+  const PatchButtonId outGrainPlayed = PUSHBUTTON;
+  const PatchParameterId outGrainPlayback = PARAMETER_F;
+  const PatchParameterId outGrainEnvelope = PARAMETER_G;
+
+  ACDC acdc;
+  StereoDcBlockingFilter* dcFilter;
+  VoltsPerOctave voct;
+
+  Sample* recordBuffer;
+  int recordWriteIndex;
+
+  Grain* grains[MAX_GRAINS];
+  int availableGrains[MAX_GRAINS];
+  int activeGrains;
+  uint16_t  freeze;
+  AudioBuffer* grainBuffer;
+  float grainRatePhasor;
+  bool grainTriggered;
+  float grainTriggerDelay;
+
+  // these are expressed as a percentage of the total buffer size
+  const float minGrainSize;
+  const float maxGrainSize;
+
+  const int playedGateSampleLength;
+  int   playedGate;
+
+  AudioBuffer* feedbackBuffer;
+  BiquadFilter* feedbackFilterLeft;
+  BiquadFilter* feedbackFilterRight;
+  BiquadFilter* antialiasLeft;
+  BiquadFilter* antialiasRight;
+  BiquadFilter* outputFilterLeft;
+  BiquadFilter* outputFilterRight;
+
+  SmoothFloat grainOverlap;
+  SmoothFloat grainPosition;
+  SmoothFloat grainSize;
+  SmoothFloat grainSpeed;
+  SmoothFloat grainEnvelope;
+  SmoothFloat grainSpread;
+  SmoothFloat grainVelocity;
+  SmoothFloat feedback;
+  SmoothFloat dryWet;
+  float grainSizeHint;
+  float smoothGrainCount;
+  float gainNormalization;
+  float smoothGrainRms;
+  int bufferTriggerCounter;
+
+public:
+  GrainzPatch()
+    : acdc(this), recordBuffer(0), recordWriteIndex(0), grainBuffer(0)
+    , grainRatePhasor(0), grainTriggered(false), activeGrains(0), freeze(OFF)
+    , minGrainSize(getSampleRate()*0.008f / RECORD_BUFFER_SIZE) // 8ms
+    , maxGrainSize(getSampleRate()*1.0f / RECORD_BUFFER_SIZE) // 1 second
+    , playedGateSampleLength(10 * getSampleRate() / 1000), playedGate(0)
+    , voct(-0.5f, 4)
+  {
+    grainSizeHint = 1024.0f;
+    smoothGrainCount = 0.0f;
+    gainNormalization = 1.0f;
+    smoothGrainRms = 0.0f;
+    bufferTriggerCounter = 0;
+    voct.setTune(-4);
+    dcFilter = StereoDcBlockingFilter::create(0.995f);
+    feedbackFilterLeft = BiquadFilter::create(getSampleRate());
+    feedbackFilterRight = BiquadFilter::create(getSampleRate());
+    antialiasLeft = BiquadFilter::create(getSampleRate());
+    antialiasRight = BiquadFilter::create(getSampleRate());
+    feedbackBuffer = AudioBuffer::create(2, getBlockSize());
+
+    recordBuffer = new Sample[RECORD_BUFFER_SIZE];
+    grainBuffer = AudioBuffer::create(2, getBlockSize());
+
+    for (int i = 0; i < MAX_GRAINS; ++i)
+    {
+      grains[i] = Grain::create(recordBuffer, RECORD_BUFFER_SIZE);
+    }
+
+    registerParameter(inDryWet, "Dry/Wet");
+    registerParameter(inSize, "Size");
+    registerParameter(inSpeed, "Speed");
+    registerParameter(inDensity, "Density");
+    registerParameter(inEnvelope, "Envelope");
+    registerParameter(inSpread, "Spread");
+    registerParameter(inVelocity, "Velocity Variation");
+    registerParameter(outGrainPlayback, "Playback>");
+    registerParameter(outGrainEnvelope, "Envelope>");
+
+    // defaults for MIDI-only params
+    setParameterValue(inEnvelope, 0.5f);
+    setParameterValue(inSpread, 0);
+    setParameterValue(inVelocity, 0);
+  }
+
+  ~GrainzPatch()
+  {
+    StereoDcBlockingFilter::destroy(dcFilter);
+    BiquadFilter::destroy(feedbackFilterLeft);
+    BiquadFilter::destroy(feedbackFilterRight);
+    BiquadFilter::destroy(antialiasLeft);
+    BiquadFilter::destroy(antialiasRight);
+    AudioBuffer::destroy(feedbackBuffer);
+    AudioBuffer::destroy(grainBuffer);
+
+    delete[] recordBuffer;
+
+    for (int i = 0; i < MAX_GRAINS; i+=2)
+    {
+      Grain::destroy(grains[i]);
+    }
+  }
+
+  void buttonChanged(PatchButtonId bid, uint16_t value, uint16_t samples) override
+  {
+    if (bid == inTrigger && value == ON)
+    {
+      grainTriggerDelay = samples;
+      grainTriggered = true;
+    }
+    else if (bid == inFreeze && value == ON)
+    {
+      freeze = freeze == ON ? OFF : ON;
+    }
+  }
+
+  void processAudio(AudioBuffer& audio) override
+  {
+#ifdef PROFILE
+    char debugMsg[64];
+    char* debugCpy = stpcpy(debugMsg, "blk ");
+    debugCpy = stpcpy(debugCpy, msg_itoa(audio.getSize(), 10));
+    const float processStart = getElapsedBlockTime();
+#endif
+    const int size = audio.getSize();
+    FloatArray inOutLeft = audio.getSamples(0);
+    FloatArray inOutRight = audio.getSamples(1);
+    FloatArray grainLeft = grainBuffer->getSamples(0);
+    FloatArray grainRight = grainBuffer->getSamples(1);
+    FloatArray feedLeft = feedbackBuffer->getSamples(0);
+    FloatArray feedRight = feedbackBuffer->getSamples(1);
+
+    // like Clouds, Density describes how many grains we want playing simultaneously at any given time
+    float grainDensity = getParameterValue(inDensity);
+    float overlap = 0;
+    if (grainDensity >= 0.53f)
+    {
+      overlap = (grainDensity - 0.53f) * 2.12f;
+    }
+    else if (grainDensity <= 0.47f)
+    {
+      overlap = (0.47f - grainDensity) * 2.12f;
+    }
+    grainOverlap = overlap * overlap * overlap;
+    grainSize = (minGrainSize + getParameterValue(inSize)*(maxGrainSize - minGrainSize));
+    grainSpeed = voct.getFrequency(getParameterValue(inSpeed)) / 440.0f;
+    grainEnvelope = getParameterValue(inEnvelope);
+    grainSpread = getParameterValue(inSpread);
+    grainVelocity = getParameterValue(inVelocity);
+    dryWet = getParameterValue(inDryWet);
+
+    // read CV from audio inputs 3 and 4
+    float cvPos = acdc.readCV(audio, ACDC::CV_IN_1);
+    float cvFB = acdc.readCV(audio, ACDC::CV_IN_2);
+    grainPosition = cvPos * 0.25f;
+    feedback = cvFB;
+
+    dcFilter->process(audio, audio);
+
+    if (playedGate > 0)
+    {
+      playedGate -= getBlockSize();
+    }
+
+    if (freeze == OFF)
+    {
+      // Note: the way feedback is applied is based on how Clouds does it
+      float cutoff = (20.0f + 100.0f * feedback * feedback);
+      feedbackFilterLeft->setHighPass(cutoff, 1);
+      feedbackFilterLeft->process(feedLeft);
+      feedbackFilterRight->setHighPass(cutoff, 1);
+      feedbackFilterRight->process(feedRight);
+      float softLimitCoeff = feedback * 1.4f;
+      for (int i = 0; i < size; ++i)
+      {
+        float left = inOutLeft[i];
+        float right = inOutRight[i];
+        left += feedback * (SoftLimit(softLimitCoeff * feedLeft[i] + left) - left);
+        right += feedback * (SoftLimit(softLimitCoeff * feedRight[i] + right) - right);
+        recordBuffer[recordWriteIndex] = Sample(left*FloatToSample, right*FloatToSample);
+        recordWriteIndex = (recordWriteIndex + 1) & RECORD_BUFFER_WRAP;
+      }
+    }
+
+    // use smoothed grain size hint for scheduling (a la Clouds)
+    grainSizeHint += 0.1f * (grainSize * RECORD_BUFFER_SIZE - grainSizeHint);
+    float targetGrains = MAX_GRAINS * grainOverlap;
+    float grainProb = targetGrains / grainSizeHint;
+    float grainSpacing = grainSizeHint / targetGrains;
+
+    if (grainDensity < 0.5f)
+    {
+      grainProb = -1.0f;
+    }
+    else
+    {
+      grainRatePhasor = -getBlockSize();
+    }
+
+    int numAvailableGrains = updateAvailableGrains();
+    const int readIdx = recordWriteIndex - size;
+    for (int i = 0; i < size; ++i)
+    {
+      grainRatePhasor += 1.0f;
+      bool startProb = randf() < grainProb && targetGrains > activeGrains;
+      bool startSteady = grainRatePhasor >= grainSpacing;
+      bool startGrain = startProb || startSteady || grainTriggered;
+      if (startGrain && numAvailableGrains)
+      {
+        --numAvailableGrains;
+        int gidx = availableGrains[numAvailableGrains];
+        Grain* g = grains[gidx];
+        float grainDelay = i > grainTriggerDelay ? i : grainTriggerDelay;
+        int head = readIdx + i;
+        float grainEndPos = (float)head / RECORD_BUFFER_SIZE;
+        float pan = 0.5f + (randf() - 0.5f)*grainSpread;
+        float vel = 1.0f + (randf() * 2 - 1.0f)*grainVelocity;
+        g->trigger(grainDelay, grainEndPos - grainPosition, grainSize, grainSpeed, grainEnvelope, pan, vel);
+        grainTriggered = false;
+        grainTriggerDelay = 0;
+        grainRatePhasor = 0;
+        playedGate = playedGateSampleLength;
+      }
+    }
+
+#ifdef PROFILE
+    const float genStart = getElapsedBlockTime();
+#endif
+    float avgProgress = 0;
+    float avgEnvelope = 0;
+    int prevActiveGrains = activeGrains;
+    activeGrains = 0;
+    bool clear = true;
+
+    for (int gi = 0; gi < MAX_GRAINS; ++gi)
+    {
+      auto g = grains[gi];
+
+      if (!g->isDone)
+      {
+        avgEnvelope += g->envelope();
+        avgProgress += g->progress();
+        ++activeGrains;
+        if (clear) {
+          g->generate<true>(grainLeft, grainRight, size);
+          clear = false;
+        }
+        else {
+          g->generate<false>(grainLeft, grainRight, size);
+        }
+        // grain completed during this block
+        if (g->isDone)
+          bufferTriggerCounter = getSampleRate() * 0.05f;
+      }
+    }
+    if (clear) {
+      grainLeft.clear();
+      grainRight.clear();
+    }
+    // smoothed gain normalization (asymmetric slew, a la Clouds)
+    float slewRate = activeGrains > smoothGrainCount ? 0.9f : 0.2f;
+    smoothGrainCount += slewRate * (activeGrains - smoothGrainCount);
+    float targetGain = smoothGrainCount > 2.0f
+        ? 1.0f / sqrtf(smoothGrainCount - 1.0f)
+        : 1.0f;
+    // scale by envelope shape: wider windows produce more energy
+    targetGain *= 1.0f + grainEnvelope;
+    // per-sample smoothing of gain normalization
+    for (int i = 0; i < size; ++i) {
+      gainNormalization += 0.01f * (targetGain - gainNormalization);
+      grainLeft[i] *= gainNormalization;
+      grainRight[i] *= gainNormalization;
+    }
+    float aaCutoff = grainSpeed * getSampleRate() * 0.4f;
+    aaCutoff = aaCutoff < 400.0f ? 400.0f : (aaCutoff > 18000.0f ? 18000.0f : aaCutoff);
+    antialiasLeft->setLowPass(aaCutoff, FilterStage::BUTTERWORTH_Q);
+    antialiasRight->setLowPass(aaCutoff, FilterStage::BUTTERWORTH_Q);
+    antialiasLeft->process(grainLeft);
+    antialiasRight->process(grainRight);
+    grainLeft.copyTo(feedLeft);
+    grainRight.copyTo(feedRight);
+
+    if (activeGrains > 0)
+    {
+      avgEnvelope /= activeGrains;
+      avgProgress /= activeGrains;
+    }
+#ifdef PROFILE
+    const float genTime = getElapsedBlockTime() - genStart;
+    debugCpy = stpcpy(debugCpy, " gen(");
+    debugCpy = stpcpy(debugCpy, msg_itoa(activeGrains, 10));
+    debugCpy = stpcpy(debugCpy, ") ");
+    debugCpy = stpcpy(debugCpy, msg_itoa((int)(genTime * 1000), 10));
+#endif
+
+    const float wetAmt = dryWet;
+    const float dryAmt = 1.0f - wetAmt;
+    for (int i = 0; i < size; ++i)
+    {
+      inOutLeft[i]  = inOutLeft[i]*dryAmt  + grainLeft[i]*wetAmt;
+      inOutRight[i] = inOutRight[i]*dryAmt + grainRight[i]*wetAmt;
+    }
+
+    // CV output 3: grain cycle trigger (per-sample countdown)
+    FloatArray cvOut3 = audio.getSamples(ACDC::CV_OUT_1);
+    for (int i = 0; i < size; ++i) {
+      cvOut3[i] = bufferTriggerCounter > 0 ? 1.0f : 0.0f;
+      if (bufferTriggerCounter > 0)
+        --bufferTriggerCounter;
+    }
+
+    // CV output 4: smoothed grain RMS envelope
+    float grainRms = grainLeft.getRms();
+    smoothGrainRms += 0.05f * (grainRms - smoothGrainRms);
+    float envOut = smoothGrainRms * 4.0f;
+    envOut = envOut > 1.0f ? 1.0f : envOut;
+    acdc.writeCV(audio, ACDC::CV_OUT_2, envOut);
+
+    // LED signal meters
+    acdc.meterInputLED(0, audio, ACDC::AUDIO_L);
+    acdc.meterInputLED(1, audio, ACDC::AUDIO_R);
+    acdc.setInputLED(2, grainPosition * 4.0f);
+    acdc.setInputLED(3, feedback);
+    acdc.meterOutputLED(0, audio, ACDC::AUDIO_L);
+    acdc.meterOutputLED(1, audio, ACDC::AUDIO_R);
+    acdc.setOutputLED(2, bufferTriggerCounter > 0 ? 1.0f : 0.0f);
+    acdc.setOutputLED(3, envOut);
+
+    setButton(inFreeze, freeze);
+    setButton(outGrainPlayed, playedGate > 0);
+    setParameterValue(outGrainPlayback, avgProgress);
+    setParameterValue(outGrainEnvelope, avgEnvelope);
+
+#ifdef PROFILE
+    const float processTime = getElapsedBlockTime() - processStart - genTime;
+    debugCpy = stpcpy(debugCpy, " proc ");
+    debugCpy = stpcpy(debugCpy, msg_itoa((int)(processTime * 1000), 10));
+    debugMessage(debugMsg);
+#endif
+  }
+private:
+
+  int updateAvailableGrains()
+  {
+    int count = 0;
+    for (int gi = 0; gi < MAX_GRAINS; ++gi)
+    {
+      if (grains[gi]->isDone)
+      {
+        availableGrains[count++] = gi;
+      }
+    }
+    return count;
+  }
+};
